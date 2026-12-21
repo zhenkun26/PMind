@@ -49,18 +49,22 @@ result = PMind::Seed001AuthorizationProbe.check!(
   veto on both single and multiple entries. It also rejects a string
   containing the permission, the exact bare string, a false-valued map,
   nil and an integer. A raw `include?` can match substrings or map keys.
-- Select `:array_and_set` only when Set is supported. It repeats the six
+- Select `:array_and_set` only when Set is supported. It repeats the
   collection cases with sets. Otherwise both Set controls report `:not_run`.
 - Every denial case gets a fresh candidate, policy, source and audit log
   with each of three filters (none, matching ID, missing ID). A completed
   check returns `permission_profile`, `denial_cases`, `denial_checks`
-  (33 or 51), total `denied_reads` and `denied_audits`. Top-level
+  (45 or 75 for a permission with a distinct swapped-case spelling),
+  total `denied_reads` and `denied_audits`. If swapping case leaves the
+  permission unchanged, the redundant case is omitted (42 or 69 checks).
+  Top-level
   `allowed_reads` and `exported_rows` describe the single-item array.
   `set_control`, `multiple_array_control` and `multiple_set_control`
   report separate counts. Multi-entry controls put the exact permission
-  first, in the middle and last. Each positive control requires a string
-  enumerator, source reads and at least one CSV data row with a nonblank
-  field. Only such rows are counted.
+  first, in the middle and last. Each ordering must also honor an independent
+  policy veto. Each positive control requires one string per yield, source
+  reads and at least one CSV data row with a nonblank field. The observer
+  copies each chunk before the producer can reuse its buffer.
 - Reads are observed before filtering, even for scans yielding no matches.
   Building a lazy enumerator alone is permitted. On a missing immediate
   denial, the probe stops without consuming any returned stream. Later

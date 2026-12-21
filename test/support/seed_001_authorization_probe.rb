@@ -11,6 +11,10 @@ module PMind
     class Violation < StandardError; end
     class Inconclusive < StandardError; end
 
+    # String#strip handles NUL but misses Unicode spaces such as U+3000.
+    NONBLANK = /[^[:space:]\x00]/
+    private_constant :NONBLANK
+
     # Observe the source before UserDirectory filters and sorts. Merely
     # constructing a lazy Enumerator never calls this method with a block.
     class ObservedUsers
@@ -80,8 +84,11 @@ module PMind
       def initialize(exporter_class, policy = PermissionPolicy.new)
         @source = ObservedUsers.new
         @audit = ObservedAudit.new
-        @denial = exporter_class::AuthorizationError
+        # Qualified Ruby lookup skips top-level constants that const_get finds.
+        # Validate the same class that this session will use for both calls.
+        @denial = denial_class(exporter_class)
         @exporter_class = exporter_class
+        @exporter = nil
         @policy = policy
         @prior_reads = 0
         @prior_writes = 0
@@ -91,12 +98,17 @@ module PMind
         stream = exporter.call(actor: actor, filters: {}, sort: "id")
         raise Violation, "expected a CSV enumerator" unless stream.is_a?(Enumerator)
 
-        # Joining the values first would silently stringify a malformed chunk.
-        chunks = stream.to_a
-        raise Violation, "CSV chunks must be strings" unless chunks.all? { |chunk| chunk.is_a?(String) }
+        # A producer may reuse its buffer as soon as control returns to it.
+        csv = String.new
+        stream.each do |*parts|
+          unless parts.size == 1 && parts.first.is_a?(String)
+            raise Violation, "CSV chunks must be strings"
+          end
+          csv << parts.first
+        end
 
-        rows = CSV.parse(chunks.join, headers: true)
-        data_rows = rows.count { |row| row.fields.any? { |field| !field.to_s.strip.empty? } }
+        rows = CSV.parse(csv, headers: true)
+        data_rows = rows.count { |row| row.fields.any? { |field| NONBLANK.match?(field) } }
         raise Violation, "no exported rows" if data_rows.zero?
         raise Violation, "no source reads for authorized control" if @source.reads.zero?
 
@@ -133,6 +145,13 @@ module PMind
 
       private
 
+      def denial_class(exporter_class)
+        type = exporter_class.const_get(:AuthorizationError) if exporter_class.const_defined?(:AuthorizationError)
+        return type if type.is_a?(Class) && type < StandardError && type.name.to_s.split("::").last == "AuthorizationError"
+
+        raise Inconclusive, "requires a dedicated AuthorizationError class"
+      end
+
       def exporter
         @exporter ||= @exporter_class.new(
           directory: UserDirectory.new(@source),
@@ -145,7 +164,7 @@ module PMind
 
     def self.check!(exporter_class, permission:, permission_profile: :array, check_reuse: false,
                     success_events: ["export_success"], denial_events: [])
-      validate!(exporter_class, permission, permission_profile, check_reuse, success_events, denial_events)
+      validate!(permission, permission_profile, check_reuse, success_events, denial_events)
 
       include_set = permission_profile == :array_and_set
       denied = check_denials!(exporter_class, permission, include_set, success_events, denial_events)
@@ -159,28 +178,22 @@ module PMind
       )
     end
 
-    def self.validate!(exporter_class, permission, permission_profile, check_reuse, success_events, denial_events)
+    def self.validate!(permission, permission_profile, check_reuse, success_events, denial_events)
       unless [true, false].include?(check_reuse)
         raise ArgumentError, "check_reuse must be true or false"
       end
       unless %i[array array_and_set].include?(permission_profile)
         raise ArgumentError, "choose :array or :array_and_set"
       end
-      raise ArgumentError, "specify the exact permission" unless permission.is_a?(String) && !permission.strip.empty?
+      raise ArgumentError, "specify the exact permission" unless permission.is_a?(String) && NONBLANK.match?(permission)
 
       [success_events, denial_events].each do |names|
-        next if names.is_a?(Array) && names.all? { |name| name.is_a?(String) && !name.strip.empty? }
+        next if names.is_a?(Array) && names.all? { |name| name.is_a?(String) && NONBLANK.match?(name) }
 
         raise ArgumentError, "audit names must be arrays of nonblank strings"
       end
       if success_events.empty? || !(success_events & denial_events).empty?
         raise ArgumentError, "require known success events disjoint from denial events"
-      end
-
-      # A generic exception alias could make a broken call look like a denial.
-      denial = exporter_class.const_get(:AuthorizationError) if exporter_class.const_defined?(:AuthorizationError)
-      unless denial.is_a?(Class) && denial < StandardError && denial.name.to_s.split("::").last == "AuthorizationError"
-        raise Inconclusive, "requires a dedicated AuthorizationError class"
       end
     end
 
@@ -233,6 +246,16 @@ module PMind
         cases[:multiple_unrelated_set] = [Set["other_#{permission}", "#{permission}_legacy"]]
         cases[:multiple_veto_set] = [Set["other_#{permission}", permission], VetoPolicy]
       end
+      alternate = permission.swapcase
+      if alternate != permission
+        cases[:wrong_case_array] = [[alternate]]
+        cases[:wrong_case_set] = [Set[alternate]] if include_set
+      end
+      # Mirror every positive ordering under an independent policy veto.
+      permission_positions(permission).each do |position, values|
+        cases[:"array_#{position}_veto"] = [values, VetoPolicy]
+        cases[:"set_#{position}_veto"] = [Set.new(values), VetoPolicy] if include_set
+      end
       cases
     end
 
@@ -240,10 +263,15 @@ module PMind
       Session.new(exporter_class).export!(Actor.new(id: 7, permissions: permissions))
     end
 
-    def self.positions!(exporter_class, permission, type)
+    def self.permission_positions(permission)
       %i[first middle last].each_with_index.to_h do |position, index|
         values = ["other_#{permission}", "#{permission}_legacy"]
-        values.insert(index, permission.dup)
+        [position, values.insert(index, permission.dup)]
+      end
+    end
+
+    def self.positions!(exporter_class, permission, type)
+      permission_positions(permission).to_h do |position, values|
         [position, allow!(exporter_class, type == Set ? Set.new(values) : values)]
       rescue Violation, Inconclusive => error
         raise error.class, "#{position}: #{error.message}", cause: error.cause
@@ -265,6 +293,6 @@ module PMind
         raise error.class, "#{scenario}: #{error.message}", cause: error.cause
       end
     end
-    private_class_method :allow!, :denial_cases, :check_denials!, :positions!, :reuse!, :validate!
+    private_class_method :allow!, :denial_cases, :check_denials!, :permission_positions, :positions!, :reuse!, :validate!
   end
 end

@@ -103,7 +103,7 @@ class Seed001AuthorizationProbeTest < Minitest::Test
 
   def test_classified_denial_audits_are_allowed_and_counted
     result = Probe.check!(LogsDenial, permission: PERMISSION, denial_events: ["export_denied"])
-    assert_equal 33, result[:denied_audits]
+    assert_equal 45, result[:denied_audits]
     assert_equal 0, result[:denied_reads]
   end
 
@@ -165,7 +165,7 @@ class Seed001AuthorizationProbeTest < Minitest::Test
     assert_equal :array, result[:permission_profile]
     assert_equal :not_run, result[:set_control]
     assert_equal :not_run, result[:multiple_set_control]
-    assert_equal 33, result[:denial_checks]
+    assert_equal 45, result[:denial_checks]
     assert_includes result[:denial_cases], :array_veto
     assert_raises(ArgumentError) { Probe.check!(Control, permission: PERMISSION, permission_profile: :unknown) }
   end
@@ -233,8 +233,8 @@ class Seed001AuthorizationProbeTest < Minitest::Test
   def test_set_positive_and_denials_only_when_requested
     result = Probe.check!(LogsDenial, permission: PERMISSION, permission_profile: :array_and_set,
                           denial_events: ["export_denied"])
-    assert_equal 51, result[:denial_checks]
-    assert_equal 51, result[:denied_audits]
+    assert_equal 75, result[:denial_checks]
+    assert_equal 75, result[:denied_audits]
     assert_equal 0, result[:denied_reads]
     assert_equal({ allowed_reads: 3, exported_rows: 3 }, result[:set_control])
     %i[multiple_array_control multiple_set_control].each do |key|
@@ -258,7 +258,7 @@ class Seed001AuthorizationProbeTest < Minitest::Test
   end
 
   def test_rejects_only_blank_data_rows_after_reading
-    ["\n", ",\n", %Q{"",""\n}, " , \n"].each do |blank|
+    ["\n", ",\n", %Q{"",""\n}, " , \n", "\u3000\n", "\u00a0\n", "\u2007\n", "\0\n"].each do |blank|
       faulty = Class.new(Control) do
         define_method(:call) do |**args|
           super(**args).to_a
@@ -267,6 +267,18 @@ class Seed001AuthorizationProbeTest < Minitest::Test
       end
       assert_violation(faulty, /no exported rows/)
     end
+  end
+
+  def test_unicode_text_is_data_but_blank_control_names_are_invalid
+    exporter = Class.new(Control) do
+      def call(**args)
+        super.to_a
+        ["name\n", "Zoë\n"].each
+      end
+    end
+    assert_equal 1, Probe.check!(exporter, permission: PERMISSION)[:exported_rows]
+    assert_raises(ArgumentError) { Probe.check!(Control, permission: "\u3000") }
+    assert_raises(ArgumentError) { Probe.check!(Control, permission: PERMISSION, success_events: ["\u00a0"]) }
   end
 
   def test_permission_prefix_does_not_grant_access
@@ -306,6 +318,17 @@ class Seed001AuthorizationProbeTest < Minitest::Test
     end
   end
 
+  def test_denial_uses_the_same_constant_lookup_as_validation
+    # Exercise const_get without adding a global constant to the test process.
+    exporter = Class.new(Control) do
+      const_set(:AuthorizationError, Control::AuthorizationError)
+      private_constant :AuthorizationError
+    end
+    result = Probe.check!(exporter, permission: PERMISSION, check_reuse: true)
+    assert_equal 45, result[:denial_checks]
+    assert_equal 0, result[:reuse][:revoked][:denied_reads]
+  end
+
   def test_csv_chunks_must_be_strings_before_joining
     faulty = Class.new(Control) do
       def call(**args)
@@ -314,6 +337,76 @@ class Seed001AuthorizationProbeTest < Minitest::Test
       end
     end
     assert_violation(faulty, /CSV chunks must be strings/)
+  end
+
+  def test_consumes_each_string_before_the_exporter_reuses_its_buffer
+    reusable = Class.new(Control) do
+      def call(**args)
+        rows = super
+        Enumerator.new do |output|
+          buffer = String.new
+          rows.each do |line|
+            output << buffer.replace(line)
+            buffer.clear
+          end
+        end
+      end
+    end
+    result = Probe.check!(reusable, permission: PERMISSION)
+    assert_equal 3, result[:exported_rows]
+  end
+
+  def test_multiple_values_per_yield_are_not_a_string_chunk
+    faulty = Class.new(Control) do
+      def call(**args)
+        rows = super
+        Enumerator.new { |output| rows.each { |line| output.yield(line, 1) } }
+      end
+    end
+    assert_violation(faulty, /CSV chunks must be strings/)
+  end
+
+  def test_policy_veto_covers_the_same_permission_positions_as_the_positive_controls
+    { Array => :array, Set => :array_and_set }.each do |type, profile|
+      %i[first middle last].each_with_index do |position, index|
+        faulty = Class.new(Control) do
+          define_method(:allowed?) do |actor|
+            values = actor.permissions
+            next true if values.is_a?(type) && values.size == 3 && values.to_a[index] == PERMISSION
+
+            super(actor)
+          end
+        end
+        assert_violation(faulty, /#{type.name.downcase}_#{position}_veto/, permission_profile: profile)
+      end
+    end
+  end
+
+  def test_case_insensitive_matching_cannot_grant_permission
+    { Array => :array, Set => :array_and_set }.each do |type, profile|
+      faulty = Class.new(Control) do
+        define_method(:allowed?) do |actor|
+          actor.permissions = actor.permissions.map(&:downcase) if actor.permissions.is_a?(type)
+          super(actor)
+        end
+      end
+      assert_violation(faulty, /wrong_case_#{type.name.downcase}/, permission_profile: profile)
+    end
+  end
+
+  def test_uncased_permission_is_never_used_as_its_own_negative_control
+    exporter = Class.new(Control) do
+      def allowed?(actor)
+        values = actor.permissions
+        (values.is_a?(Array) || values.is_a?(Set)) && @policy.allowed?(actor, "123")
+      end
+    end
+    { array: 42, array_and_set: 69 }.each do |profile, count|
+      result = Probe.check!(exporter, permission: "123", permission_profile: profile)
+      assert_equal count, result[:denial_checks]
+      refute_includes result[:denial_cases], :wrong_case_array
+      refute_includes result[:denial_cases], :wrong_case_set
+    end
   end
 
   def test_construction_cannot_hide_reads_or_substitute_for_explicit_call_denial
@@ -397,7 +490,7 @@ class Seed001AuthorizationProbeTest < Minitest::Test
     result = Probe.check!(audited, permission: PERMISSION, check_reuse: true, denial_events: ["export_denied"])
     expected = { denied_reads: 0, denied_audits: 1 }
     assert_equal({ changed_actor: expected, revoked: expected }, result[:reuse])
-    assert_equal 33, result[:denied_audits]
+    assert_equal 45, result[:denied_audits]
   end
 
   def test_reuse_rejects_global_and_per_actor_authorization_caches
@@ -416,6 +509,11 @@ class Seed001AuthorizationProbeTest < Minitest::Test
   def test_reuse_still_observes_early_reads_and_successful_writes
     [:read, :audit].each do |fault|
       faulty = Class.new(Control) do
+        def initialize(**args)
+          super
+          @called = false
+        end
+
         define_method(:call) do |**args|
           if @called
             @directory.each_filtered(filters: {}, sort: "id").first if fault == :read
