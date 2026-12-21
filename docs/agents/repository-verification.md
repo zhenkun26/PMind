@@ -18,6 +18,11 @@ Runs dependency-free deterministic repository gates in order:
 
 Only after all five pass does it print `PMIND_LOCAL_DETERMINISTIC_VERIFICATION_PASS`. This proves the checked local contracts and tests, not calibration readiness, provider integration, production operation, or product effect.
 
+The suite includes self-tests for an optional [Seed 001 authorization
+diagnostic](seed-001-authorization-probe.md). A reviewer can use it with
+an approved candidate in an isolated, unscored copy. The suite itself
+loads only synthetic controls and leaves the frozen evaluation unchanged.
+
 ```sh
 PMIND_CALIBRATION_WORKSPACE_SET=/absolute/path/calibration-001 rake
 # equivalent to:
